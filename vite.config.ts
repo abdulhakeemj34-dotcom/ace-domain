@@ -3,19 +3,25 @@ import { defineConfig, loadEnv, type Plugin } from 'vite';
 import aiChatHandler from './api/ai-chat.ts';
 
 const backendEnvKeys = [
+  'ACE_AI_ALLOWED_ORIGINS',
   'AI_PROVIDER',
   'AWS_BEARER_TOKEN_BEDROCK',
   'AWS_REGION',
   'BEDROCK_MODEL_ID',
   'BEDROCK_REGION',
   'OPENAI_API_KEY',
-  'OPENAI_MODEL'
+  'OPENAI_MODEL',
+  'UPSTASH_REDIS_REST_TOKEN',
+  'UPSTASH_REDIS_REST_URL',
+  'VITE_SUPABASE_ANON_KEY',
+  'VITE_SUPABASE_URL'
 ];
 
 function aceAiDevApi(mode: string): Plugin {
   return {
     name: 'ace-ai-dev-api',
     configureServer(server) {
+      process.env.ACE_AI_LOCAL_DEVELOPMENT = 'true';
       const env = loadEnv(mode, process.cwd(), '');
 
       backendEnvKeys.forEach((key) => {
