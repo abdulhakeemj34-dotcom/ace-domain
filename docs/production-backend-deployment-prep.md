@@ -63,6 +63,12 @@ Backend-only variables:
 - `ACE_AI_ALLOWED_ORIGINS`
 - Optional `OPENAI_API_KEY`
 - Optional `OPENAI_MODEL`
+- `UPSTASH_REDIS_REST_URL`
+- `UPSTASH_REDIS_REST_TOKEN`
+
+Supabase bearer tokens are verified server-side against the Supabase Auth user endpoint using the public Supabase URL and anon key. The frontend attaches the signed-in user's access token to `/api/ai-chat`. Do not use or add a Supabase service-role key.
+
+Production requires both Upstash Redis REST variables. The endpoint fails closed if shared usage controls are unavailable. Its atomic Redis limits allow up to 5 requests per user per minute, 40 requests and 40,000 input characters per user per UTC day, and 1,000 requests and 1,000,000 input characters globally per UTC day. Messages are capped at 4,000 characters each, 12,000 total input characters, and 900 provider output tokens. Local development uses an in-memory limiter when Upstash is not configured.
 
 Recommended first production AI provider:
 
@@ -104,11 +110,12 @@ This is safe because it is only a public endpoint URL. It is not an API key.
 2. Confirm Vercel reads `vercel.json`: Vite, `npm run build`, output `dist`.
 3. Add Supabase public env values.
 4. Add backend-only Bedrock env values.
-5. Add `ACE_AI_ALLOWED_ORIGINS` with the deployed web origin and Capacitor local origins.
-6. Deploy.
-7. Open the deployed app.
-8. Test Ace AI with a short prompt.
-9. If using native builds, set `VITE_ACE_AI_API_URL` to the deployed `/api/ai-chat` URL before `npm run build` and `npm run cap:sync`.
+5. Create an Upstash Redis database and add `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` as backend-only environment values.
+6. Add `ACE_AI_ALLOWED_ORIGINS` with the deployed web origin and Capacitor local origins. CORS is only a browser access rule; every request still requires a verified Supabase user token.
+7. Deploy.
+8. Open the deployed app and sign in.
+9. Test Ace AI with a short prompt, then confirm unauthenticated calls fail and usage limits are enforced.
+10. If using native builds, set `VITE_ACE_AI_API_URL` to the deployed `/api/ai-chat` URL before `npm run build` and `npm run cap:sync`.
 
 ## Safe Endpoint Test
 

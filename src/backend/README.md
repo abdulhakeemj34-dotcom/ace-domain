@@ -73,6 +73,9 @@ The backend-only AI foundation lives at `api/ai-chat.ts`.
 
 - Method: `POST`
 - Route: `/api/ai-chat`
+- Requires a Supabase access token in the `Authorization: Bearer ...` header. The server verifies it with Supabase Auth and uses the verified user ID for usage limits.
+- Client-supplied `system` messages are rejected; the endpoint supplies its own system prompt.
+- Production requires Upstash Redis REST credentials for atomic per-user and global rate/usage controls. It fails closed if those controls are unavailable. Local development uses an in-memory limiter.
 - Default OpenAI model: `gpt-4o-mini`
 - Default Amazon Bedrock model: `amazon.nova-lite-v1:0`
 - OpenAI secret source: `process.env.OPENAI_API_KEY`
@@ -123,9 +126,11 @@ curl -X POST https://your-domain.example/api/ai-chat \
 
 The endpoint does not hardcode or return API keys. If no backend AI provider key is configured, it returns a safe backend configuration error.
 
+Run the API security regression tests with `npm run test:api`. They live under `tests/` so Vercel does not treat them as API routes. They cover missing and invalid tokens, system-message injection, malformed requests, rate limits, production fail-closed behavior, and both AI providers.
+
 ## Local Dev AI Endpoint
 
-During `npm run dev`, `vite.config.ts` mounts a local-only middleware for `POST /api/ai-chat`. The middleware reuses `api/ai-chat.ts` and loads backend-only AI environment variables from the root `.env` into the Vite dev server process only.
+During `npm run dev`, `vite.config.ts` mounts a local-only middleware for `POST /api/ai-chat`. The middleware reuses `api/ai-chat.ts` and loads the Supabase public project URL/anon key plus backend-only AI and optional Upstash variables into the Vite dev server process only. Local development explicitly uses an in-memory usage limiter when Upstash is not configured; deployed runtimes fail closed without shared Upstash controls.
 
 This does not expose AI keys to frontend code and does not create `VITE_OPENAI_API_KEY` or `VITE_BEDROCK_API_KEY`.
 

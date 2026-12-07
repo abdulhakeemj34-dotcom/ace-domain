@@ -1,3 +1,5 @@
+import { getCurrentSession } from './authService';
+
 type AiChatSuccess = {
   ok: true;
   reply: string;
@@ -20,7 +22,6 @@ const aiChatApiUrl = import.meta.env.VITE_ACE_AI_API_URL?.trim() || '/api/ai-cha
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
 async function readJson(response: Response): Promise<AiChatResponseBody | null> {
   try {
     const data = await response.json() as unknown;
@@ -67,9 +68,20 @@ export async function sendAiChatMessage(message: string): Promise<AiChatResult> 
   }
 
   try {
+    const session = await getCurrentSession();
+    if (!session) {
+      return {
+        error: 'Sign in to use Ace AI. Demo mode and the rest of Ace Domain are still available.',
+        ok: false
+      };
+    }
+
     const response = await fetch(aiChatApiUrl, {
       body: JSON.stringify({ message: trimmedMessage }),
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        'Content-Type': 'application/json'
+      },
       method: 'POST'
     });
     const data = await readJson(response);

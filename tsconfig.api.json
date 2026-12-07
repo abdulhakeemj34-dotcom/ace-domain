@@ -14,5 +14,5 @@
     "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.api.tsbuildinfo",
     "types": ["node"]
   },
-  "include": ["api/**/*.ts", "vite.config.ts"]
+  "include": ["api/**/*.ts", "tests/**/*.ts", "vite.config.ts"]
 }

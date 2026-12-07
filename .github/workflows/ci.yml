@@ -16,6 +16,18 @@ jobs:
   verify:
     name: Lint, TypeScript, and build
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      ACE_AI_TEST_REDIS_URL: redis://127.0.0.1:6379
 
     steps:
       - name: Check out repository
@@ -32,6 +44,9 @@ jobs:
 
       - name: Run lint
         run: npm run lint
+
+      - name: Run API security tests
+        run: npm run test:api
 
       - name: Run TypeScript check
         run: npx tsc -b --pretty false
