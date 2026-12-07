@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build --configLoader runner",
     "lint": "eslint .",
     "preview": "vite preview --configLoader runner",
-    "test:api": "node --experimental-strip-types --test tests/ai-chat.test.ts",
+    "test:api": "node --experimental-strip-types --test tests/ai-chat.test.ts tests/redis-rate-limit.integration.test.ts",
     "cap:sync": "npm run build && cap sync",
     "cap:android": "npm run build && cap open android",
     "cap:ios": "npm run build && cap open ios",

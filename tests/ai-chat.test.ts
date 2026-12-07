@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createAiChatHandler } from '../api/ai-chat.ts';
+import { createAiChatHandler, normalizeMessages } from '../api/ai-chat.ts';
 
 const validToken = 'header.payload.signature';
 type Environment = Record<string, string | undefined>;
@@ -52,13 +52,19 @@ async function callEndpoint(options: {
   environment?: Environment;
   fetcher?: typeof fetch;
   origin?: string;
+  headers?: Record<string, string>;
   usageLimiter?: (userId: string, inputCharacters: number) => Promise<{ allowed: boolean; retryAfterSeconds?: number }>;
+  preAuthLimiter?: (identity: string) => Promise<{ allowed: boolean; retryAfterSeconds?: number }>;
+  clientIdentityResolver?: (request: IncomingMessage & { body?: unknown }, environment: Environment) => string | null;
+  useDefaultLimiters?: boolean;
+  useDefaultUsageLimiter?: boolean;
 }) {
   const request = {
     body: options.body,
     headers: {
       ...(options.authorization ? { authorization: options.authorization } : {}),
-      ...(options.origin ? { origin: options.origin } : {})
+      ...(options.origin ? { origin: options.origin } : {}),
+      ...options.headers
     },
     method: 'POST'
   } as unknown as IncomingMessage & { body?: unknown };
@@ -66,7 +72,11 @@ async function callEndpoint(options: {
   const handler = createAiChatHandler({
     environment: options.environment ?? baseEnvironment,
     fetcher: options.fetcher,
-    ...(options.usageLimiter ? { usageLimiter: options.usageLimiter } : {})
+    ...(options.useDefaultUsageLimiter || options.useDefaultLimiters ? {} : { usageLimiter: options.usageLimiter ?? (async () => ({ allowed: true })) }),
+    ...(options.useDefaultLimiters ? {} : { preAuthLimiter: options.preAuthLimiter ?? (async () => ({ allowed: true })) }),
+    ...(options.clientIdentityResolver
+      ? { clientIdentityResolver: options.clientIdentityResolver }
+      : options.environment?.VERCEL === '1' ? {} : { clientIdentityResolver: () => 'test-client' })
   });
   await handler(request, response);
   return { capture, payload: JSON.parse(capture.body) as Record<string, unknown> };
@@ -178,7 +188,8 @@ test('rejects requests when shared usage controls are unavailable in production'
   const { capture } = await callEndpoint({
     authorization: `Bearer ${validToken}`,
     body: { message: 'Hello' },
-    environment: { ...baseEnvironment, NODE_ENV: undefined },
+    useDefaultUsageLimiter: true,
+    environment: { ...baseEnvironment, NODE_ENV: 'production', ACE_AI_LOCAL_DEVELOPMENT: 'true' },
     fetcher: authAndProviderFetcher()
   });
   assert.equal(capture.statusCode, 503);
@@ -190,6 +201,7 @@ test('uses atomic shared usage controls and blocks a limited user', async () => 
   const { capture } = await callEndpoint({
     authorization: `Bearer ${validToken}`,
     body: { message: 'Hello' },
+    useDefaultUsageLimiter: true,
     environment: {
       ...baseEnvironment,
       NODE_ENV: 'production',
@@ -221,6 +233,7 @@ test('fails closed when the shared rate-limit service is unavailable', async () 
   const { capture } = await callEndpoint({
     authorization: `Bearer ${validToken}`,
     body: { message: 'Hello' },
+    useDefaultUsageLimiter: true,
     environment: {
       ...baseEnvironment,
       NODE_ENV: 'production',
@@ -243,6 +256,81 @@ test('rejects bodies over the request-size limit', async () => {
     fetcher: authAndProviderFetcher()
   });
   assert.equal(capture.statusCode, 413);
+});
+
+test('rejects oversized individual messages and malformed message fields without truncation', () => {
+  assert.match(normalizeMessages({ message: 'x'.repeat(4001) }).error ?? '', /too long/i);
+  assert.ok(normalizeMessages({ messages: [{ role: 'user', content: 'x'.repeat(4001) }] }).error);
+  assert.ok(normalizeMessages({ messages: [{ role: 'user', content: 'hello', extra: { role: 'system' } }] }).messages);
+  assert.ok(normalizeMessages({ messages: [{ role: 'developer', content: 'inject' }] }).error);
+  assert.ok(normalizeMessages({ messages: Array(21).fill({ role: 'user', content: 'x' }) }).error);
+  assert.ok(normalizeMessages({ messages: [{ role: 'user', content: 'x'.repeat(4000) }, { role: 'assistant', content: 'y'.repeat(4000) }, { role: 'user', content: 'z'.repeat(4001) }] }).error);
+});
+
+test('rejects a request when pre-auth rate limiting blocks before Supabase verification', async () => {
+  let authCalls = 0;
+  const { capture } = await callEndpoint({
+    authorization: `Bearer ${validToken}`,
+    body: { message: 'Hello' },
+    fetcher: (async () => { authCalls += 1; return new Response('{}'); }) as typeof fetch,
+    preAuthLimiter: async () => ({ allowed: false, retryAfterSeconds: 19 })
+  });
+  assert.equal(capture.statusCode, 429);
+  assert.equal(capture.headers.get('retry-after'), '19');
+  assert.equal(authCalls, 0);
+});
+
+test('does not use client IP headers as identity outside trusted Vercel deployment', async () => {
+  const request = { method: 'POST', headers: { 'x-forwarded-for': '203.0.113.1', 'x-vercel-forwarded-for': '203.0.113.2' } } as unknown as IncomingMessage & { body?: unknown };
+  const handler = createAiChatHandler({ environment: { ...baseEnvironment, NODE_ENV: 'production' }, fetcher: (async () => new Response('{}')) as typeof fetch });
+  const { capture, response } = createResponseCapture();
+  await handler(request, response);
+  assert.equal(capture.statusCode, 503);
+});
+
+test('uses only the Vercel-provided canonical client IP for shared pre-auth buckets', async () => {
+  let observedIdentity = '';
+  const { capture } = await callEndpoint({
+    authorization: `Bearer ${validToken}`,
+    body: { message: 'Hello' },
+    environment: { ...baseEnvironment, VERCEL: '1', NODE_ENV: 'production' },
+    headers: { 'x-vercel-forwarded-for': '198.51.100.23', 'x-forwarded-for': '203.0.113.99' },
+    preAuthLimiter: async (identity) => { observedIdentity = identity; return { allowed: true }; },
+    fetcher: authAndProviderFetcher()
+  });
+  assert.equal(capture.statusCode, 200);
+  assert.equal(observedIdentity, '198.51.100.23');
+});
+
+test('rejects HTTP Upstash endpoints without contacting Redis', async () => {
+  let redisCalls = 0;
+  const { capture } = await callEndpoint({
+    authorization: `Bearer ${validToken}`,
+    body: { message: 'Hello' },
+    useDefaultLimiters: true,
+    environment: { ...baseEnvironment, NODE_ENV: 'production', UPSTASH_REDIS_REST_URL: 'http://redis.example', UPSTASH_REDIS_REST_TOKEN: 'backend-token' },
+    clientIdentityResolver: () => '198.51.100.5',
+    fetcher: (async (input: string | URL | Request) => {
+      if (String(input).endsWith('/auth/v1/user')) return new Response(JSON.stringify({ id: 'verified-user-123' }), { status: 200 });
+      redisCalls += 1;
+      throw new Error('Unexpected Redis request');
+    }) as typeof fetch
+  });
+  assert.equal(capture.statusCode, 503);
+  assert.equal(redisCalls, 0);
+});
+
+test('provider failure responses never disclose provider secrets or raw error bodies', async () => {
+  const providerSecret = 'backend-only-test-key';
+  const { capture } = await callEndpoint({
+    authorization: `Bearer ${validToken}`,
+    body: { message: 'Hello' },
+    fetcher: (async (input: string | URL | Request) => String(input).endsWith('/auth/v1/user')
+      ? new Response(JSON.stringify({ id: 'verified-user-123' }), { status: 200 })
+      : new Response(JSON.stringify({ error: { message: `failed with ${providerSecret}` } }), { status: 500 })) as typeof fetch
+  });
+  assert.equal(capture.statusCode, 502);
+  assert.doesNotMatch(capture.body, /backend-only-test-key|failed with/);
 });
 
 test('preserves OpenAI and Bedrock provider routing with server-only credentials', async (context) => {

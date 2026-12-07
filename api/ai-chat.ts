@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
+import { createHash } from 'node:crypto';
 
 type ChatRole = 'assistant' | 'user';
 
@@ -14,6 +16,7 @@ type ApiResponse = {
 
 type RequestWithBody = IncomingMessage & {
   body?: unknown;
+  socket?: { remoteAddress?: string };
 };
 
 type OpenAIChatResponse = {
@@ -49,13 +52,16 @@ const allowedRoles = new Set<ChatRole>(['assistant', 'user']);
 type UserIdentity = { id: string };
 type UsageLimitResult = { allowed: boolean; retryAfterSeconds?: number };
 type UsageLimiter = (userId: string, inputCharacters: number) => Promise<UsageLimitResult>;
+type PreAuthLimiter = (clientIdentity: string) => Promise<UsageLimitResult>;
 type HandlerDependencies = {
   environment?: Record<string, string | undefined>;
   fetcher?: typeof fetch;
   usageLimiter?: UsageLimiter;
+  preAuthLimiter?: PreAuthLimiter;
+  clientIdentityResolver?: (request: RequestWithBody, environment: Record<string, string | undefined>) => string | null;
 };
 
-const UPSTASH_USAGE_LIMIT_SCRIPT = `
+export const UPSTASH_USAGE_LIMIT_SCRIPT = `
 local userCalls = tonumber(redis.call('GET', KEYS[2]) or '0')
 local userChars = tonumber(redis.call('GET', KEYS[3]) or '0')
 local globalCalls = tonumber(redis.call('GET', KEYS[4]) or '0')
@@ -85,6 +91,13 @@ incrementWithExpiry(KEYS[2], 1, tonumber(ARGV[8]))
 incrementWithExpiry(KEYS[3], incomingChars, tonumber(ARGV[8]))
 incrementWithExpiry(KEYS[4], 1, tonumber(ARGV[8]))
 incrementWithExpiry(KEYS[5], incomingChars, tonumber(ARGV[8]))
+return {1, 0, 'allowed'}
+`;
+
+export const UPSTASH_PREAUTH_LIMIT_SCRIPT = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2])) end
+if count > tonumber(ARGV[1]) then return {0, math.max(1, redis.call('TTL', KEYS[1])), 'rate'} end
 return {1, 0, 'allowed'}
 `;
 
@@ -184,11 +197,11 @@ async function checkSharedUsageLimit(
   const redisUrl = environment.UPSTASH_REDIS_REST_URL?.trim();
   const redisToken = environment.UPSTASH_REDIS_REST_TOKEN?.trim();
   if (!redisUrl || !redisToken) {
-    const isTest = environment.NODE_ENV === 'test';
-    const isLocalDevelopment = environment.ACE_AI_LOCAL_DEVELOPMENT === 'true';
-    if (!isTest && !isLocalDevelopment) throw new Error('Shared usage controls are not configured.');
-    return checkDevelopmentUsage(userId, inputCharacters);
+    if (!isLocalDevelopment(environment)) throw new Error('Shared usage controls are not configured.');
+    return checkDevelopmentUsage(`user:${userId}`, inputCharacters);
   }
+
+  const endpoint = getRedisEndpoint(redisUrl);
 
   const now = new Date();
   const utcDay = now.toISOString().slice(0, 10);
@@ -205,7 +218,7 @@ async function checkSharedUsageLimit(
   const args = [5, 40, 40000, 1000, 1000000, inputCharacters, 60, secondsUntilUtcDayEnds(now), nowMs];
   const command = ['EVAL', UPSTASH_USAGE_LIMIT_SCRIPT, keys.length, ...keys, ...args];
 
-  const response = await fetcher(`${redisUrl.replace(/\/$/, '')}/pipeline`, {
+  const response = await fetcher(`${endpoint}/pipeline`, {
     body: JSON.stringify([command]),
     headers: { Authorization: `Bearer ${redisToken}`, 'Content-Type': 'application/json' },
     method: 'POST',
@@ -220,6 +233,57 @@ async function checkSharedUsageLimit(
   if (allowed === 1) return { allowed: true };
   const retryAfterSeconds = typeof retryAfter === 'number' && retryAfter > 0 ? retryAfter : 60;
   return { allowed: false, retryAfterSeconds };
+}
+
+function isLocalDevelopment(environment: Record<string, string | undefined>) {
+  return environment.ACE_AI_LOCAL_DEVELOPMENT === 'true' && environment.NODE_ENV !== 'production' && environment.VERCEL !== '1';
+}
+
+function getRedisEndpoint(redisUrl: string) {
+  let parsed: URL;
+  try { parsed = new URL(redisUrl); } catch { throw new Error('Shared usage controls are not configured.'); }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Shared usage controls require a secure HTTPS endpoint.');
+  }
+  return parsed.toString().replace(/\/$/, '');
+}
+
+async function checkSharedPreAuthLimit(identity: string, environment: Record<string, string | undefined>, fetcher: typeof fetch): Promise<UsageLimitResult> {
+  const redisUrl = environment.UPSTASH_REDIS_REST_URL?.trim();
+  const redisToken = environment.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!redisUrl || !redisToken) {
+    if (!isLocalDevelopment(environment)) throw new Error('Shared usage controls are not configured.');
+    const result = checkDevelopmentUsage(`preauth:${identity}`, 0);
+    return result;
+  }
+  const endpoint = getRedisEndpoint(redisUrl);
+  const digest = createHash('sha256').update(identity).digest('hex');
+  const ttl = 60;
+  const command = ['EVAL', UPSTASH_PREAUTH_LIMIT_SCRIPT, 1, `aceai:v1:preauth:${digest}`, 30, ttl];
+  const response = await fetcher(`${endpoint}/pipeline`, {
+    body: JSON.stringify([command]),
+    headers: { Authorization: `Bearer ${redisToken}`, 'Content-Type': 'application/json' },
+    method: 'POST',
+    signal: AbortSignal.timeout(AUTH_TIMEOUT_MS)
+  });
+  if (!response.ok) throw new Error('Shared pre-authentication control request failed.');
+  const payload: unknown = await response.json();
+  if (!Array.isArray(payload) || !isRecord(payload[0]) || !Array.isArray(payload[0].result)) throw new Error('Shared pre-authentication control returned an invalid response.');
+  const [allowed, retryAfter] = payload[0].result;
+  return allowed === 1 ? { allowed: true } : { allowed: false, retryAfterSeconds: typeof retryAfter === 'number' && retryAfter > 0 ? retryAfter : ttl };
+}
+
+function resolveTrustedClientIdentity(request: RequestWithBody, environment: Record<string, string | undefined>) {
+  if (environment.VERCEL === '1') {
+    // Vercel overwrites this platform header; require one canonical IP, never a client-supplied list.
+    const value = getHeaderValue(request.headers['x-vercel-forwarded-for'])?.trim();
+    return value && isIP(value) ? value : null;
+  }
+  if (isLocalDevelopment(environment)) {
+    const value = request.socket?.remoteAddress?.trim();
+    return value && isIP(value) ? value : null;
+  }
+  return null;
 }
 
 function checkDevelopmentUsage(userId: string, inputCharacters: number): UsageLimitResult {
@@ -317,12 +381,13 @@ export function normalizeMessages(body: unknown): { error?: string; messages?: C
       }
 
       const role = item.role as ChatRole;
-      const content = item.content.trim().slice(0, MAX_MESSAGE_LENGTH);
+      const content = item.content.trim();
 
       if (item.role === 'system') return null;
       if (!allowedRoles.has(role) || !content) {
         return null;
       }
+      if (content.length > MAX_MESSAGE_LENGTH) return null;
 
       return { content, role };
     });
@@ -347,11 +412,12 @@ export function normalizeMessages(body: unknown): { error?: string; messages?: C
     return { error: 'Invalid request body. Send JSON with message or messages.' };
   }
 
-  const message = body.message.trim().slice(0, MAX_MESSAGE_LENGTH);
+  const message = body.message.trim();
 
   if (!message) {
     return { error: 'Empty message. Send a non-empty message.' };
   }
+  if (message.length > MAX_MESSAGE_LENGTH) return { error: 'Message is too long. Shorten it and try again.' };
 
   return { messages: [{ content: message, role: 'user' }] };
 }
@@ -478,6 +544,8 @@ export function createAiChatHandler(dependencies: HandlerDependencies = {}) {
   const fetcher = dependencies.fetcher ?? fetch;
   const usageLimiter = dependencies.usageLimiter ?? ((userId, inputCharacters) =>
     checkSharedUsageLimit(userId, inputCharacters, environment, fetcher));
+  const preAuthLimiter = dependencies.preAuthLimiter ?? ((identity) => checkSharedPreAuthLimit(identity, environment, fetcher));
+  const clientIdentityResolver = dependencies.clientIdentityResolver ?? resolveTrustedClientIdentity;
 
   return async function handler(request: RequestWithBody, response: ServerResponse) {
     const corsAllowed = applyCorsHeaders(request, response, environment);
@@ -495,6 +563,23 @@ export function createAiChatHandler(dependencies: HandlerDependencies = {}) {
 
     if (request.method !== 'POST') {
       sendJson(response, 405, { error: 'Invalid request method. Use POST.' });
+      return;
+    }
+
+    const clientIdentity = clientIdentityResolver(request, environment);
+    if (!clientIdentity) {
+      sendJson(response, 503, { error: 'Ace AI request controls are temporarily unavailable.' });
+      return;
+    }
+    try {
+      const preAuth = await preAuthLimiter(clientIdentity);
+      if (!preAuth.allowed) {
+        if (preAuth.retryAfterSeconds) response.setHeader('Retry-After', String(preAuth.retryAfterSeconds));
+        sendJson(response, 429, { error: 'Too many Ace AI requests. Please try again later.' });
+        return;
+      }
+    } catch {
+      sendJson(response, 503, { error: 'Ace AI request controls are temporarily unavailable.' });
       return;
     }
 
